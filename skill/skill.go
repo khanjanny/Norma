@@ -92,7 +92,9 @@ func (r *Registry) List() []Skill {
 // the remaining skills degrade to name-only (never dropped — the model must
 // still be able to invoke them).
 const (
-	maxSkillListingChars = 8000
+	// ASTRA ships a broad specialist catalog; 16k keeps all concise discovery
+	// descriptions visible while still bounding the per-turn system-prompt cost.
+	maxSkillListingChars = 16000
 	maxSkillDescChars    = 500
 )
 

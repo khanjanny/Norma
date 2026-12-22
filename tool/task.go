@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,13 @@ const (
 	// maxTaskOutputBytes caps a single task's output file; a task that exceeds it
 	// is terminated to keep a runaway process from filling the disk.
 	maxTaskOutputBytes = 50 << 20 // 50 MiB
+	// defaultTaskMemoryLimitBytes caps the aggregate resident memory of a Bash
+	// process tree on platforms that expose process memory accounting. This keeps
+	// one generated script from invoking the host OOM killer. Set
+	// ASTRA_TOOL_MEMORY_LIMIT_MB (or NORMA_TOOL_MEMORY_LIMIT_MB) to override it;
+	// zero disables the memory watchdog.
+	defaultTaskMemoryLimitBytes = 1 << 30 // 1 GiB
+	resourcePollInterval        = 500 * time.Millisecond
 	// staleSessionTTL bounds how long another session's task directory survives
 	// before it is garbage-collected on the next Manager creation.
 	staleSessionTTL = 24 * time.Hour
@@ -70,11 +78,13 @@ type Task struct {
 	OutputPath  string
 
 	// internal, guarded by Manager.mu
-	backgrounded bool          // surfaced as a background task: notify on exit
-	notified     bool          // completion already enqueued into pending
-	oversize     bool          // terminated by the size watchdog
-	cmd          *exec.Cmd
-	done         chan struct{} // closed by watch when the process exits
+	backgrounded  bool   // surfaced as a background task: notify on exit
+	notified      bool   // completion already enqueued into pending
+	resourceKind  string // "output" or "memory" when a watchdog terminated it
+	resourceUsed  int64  // observed bytes at watchdog termination
+	resourceLimit int64  // configured byte limit that was exceeded
+	cmd           *exec.Cmd
+	done          chan struct{} // closed by watch when the process exits
 }
 
 func (t *Task) info() TaskInfo {
@@ -88,15 +98,15 @@ func (t *Task) info() TaskInfo {
 
 // TaskInfo is an immutable snapshot of a task for safe reads outside the lock.
 type TaskInfo struct {
-	ID          string
-	Kind        TaskKind
-	Command     string
-	Description string
-	Status      TaskStatus
-	ExitCode    int
-	StartTime   time.Time
-	EndTime     time.Time
-	OutputPath  string
+	ID           string
+	Kind         TaskKind
+	Command      string
+	Description  string
+	Status       TaskStatus
+	ExitCode     int
+	StartTime    time.Time
+	EndTime      time.Time
+	OutputPath   string
 	Backgrounded bool
 }
 
@@ -153,8 +163,9 @@ type Manager struct {
 	dir     string
 	seq     int
 
-	rootCtx    context.Context
-	rootCancel context.CancelFunc
+	rootCtx          context.Context
+	rootCancel       context.CancelFunc
+	memoryLimitBytes int64
 
 	// interactive PTY shell sessions (see shell_session.go). Separate map + mutex
 	// from the file-based tasks above: sessions are persistent, stdin-driven, and
@@ -165,6 +176,28 @@ type Manager struct {
 }
 
 func baseTaskDir() string { return filepath.Join(os.TempDir(), "norma") }
+
+// configuredTaskMemoryLimit reads the per-command process-tree RSS limit. ASTRA's
+// public variable takes precedence; the NORMA name keeps the vendored SDK useful
+// to other hosts. Invalid or negative values retain the safe default.
+func configuredTaskMemoryLimit() int64 {
+	raw := strings.TrimSpace(os.Getenv("ASTRA_TOOL_MEMORY_LIMIT_MB"))
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("NORMA_TOOL_MEMORY_LIMIT_MB"))
+	}
+	if raw == "" {
+		return defaultTaskMemoryLimitBytes
+	}
+	switch strings.ToLower(raw) {
+	case "off", "false", "disabled", "unlimited":
+		return 0
+	}
+	mb, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || mb < 0 || mb > ((1<<63)-1)/(1<<20) {
+		return defaultTaskMemoryLimitBytes
+	}
+	return mb << 20
+}
 
 // NewManager creates the per-session task directory and garbage-collects stale
 // directories left by previous sessions.
@@ -179,11 +212,12 @@ func NewManager(sessionID string) (*Manager, error) {
 	cleanStaleSessions(baseTaskDir(), sessionID)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		tasks:      map[string]*Task{},
-		sessions:   map[string]*ptySession{},
-		dir:        dir,
-		rootCtx:    ctx,
-		rootCancel: cancel,
+		tasks:            map[string]*Task{},
+		sessions:         map[string]*ptySession{},
+		dir:              dir,
+		rootCtx:          ctx,
+		rootCancel:       cancel,
+		memoryLimitBytes: configuredTaskMemoryLimit(),
 	}, nil
 }
 
@@ -265,10 +299,22 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 
 func (m *Manager) watch(t *Task, f *os.File) {
 	stop := make(chan struct{})
-	go m.watchSize(t, stop)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		m.watchResources(t, stop)
+	}()
 
 	err := t.cmd.Wait()
 	close(stop)
+	<-watchDone
+
+	m.mu.Lock()
+	failureNote := taskResourceFailureNote(t)
+	m.mu.Unlock()
+	if failureNote != "" {
+		_, _ = fmt.Fprintf(f, "\n\n%s\n", failureNote)
+	}
 	_ = f.Close()
 
 	m.mu.Lock()
@@ -293,9 +339,11 @@ func (m *Manager) watch(t *Task, f *os.File) {
 	m.mu.Unlock()
 }
 
-// watchSize terminates a task whose output file grows past the cap.
-func (m *Manager) watchSize(t *Task, stop chan struct{}) {
-	ticker := time.NewTicker(2 * time.Second)
+// watchResources terminates a task whose output file or aggregate process-tree
+// resident memory grows past its cap. Memory accounting is platform-specific;
+// unsupported platforms simply return ok=false and retain the output watchdog.
+func (m *Manager) watchResources(t *Task, stop chan struct{}) {
+	ticker := time.NewTicker(resourcePollInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -303,23 +351,30 @@ func (m *Manager) watchSize(t *Task, stop chan struct{}) {
 			return
 		case <-ticker.C:
 			if fi, err := os.Stat(t.OutputPath); err == nil && fi.Size() > maxTaskOutputBytes {
-				m.terminate(t, TaskFailed, true)
+				m.terminateForResource(t, "output", fi.Size(), maxTaskOutputBytes)
 				return
+			}
+			if m.memoryLimitBytes > 0 && t.cmd.Process != nil {
+				if used, ok := processTreeMemoryBytes(t.cmd.Process.Pid); ok && used > m.memoryLimitBytes {
+					m.terminateForResource(t, "memory", used, m.memoryLimitBytes)
+					return
+				}
 			}
 		}
 	}
 }
 
-// terminate kills a still-running task, recording the given terminal status. The
-// watch goroutine observes the exit and finalizes EndTime / notifications.
-func (m *Manager) terminate(t *Task, status TaskStatus, oversize bool) {
+// terminateForResource fails and kills a task after a watchdog limit is crossed.
+func (m *Manager) terminateForResource(t *Task, kind string, used, limit int64) {
 	m.mu.Lock()
 	if t.Status != TaskRunning {
 		m.mu.Unlock()
 		return
 	}
-	t.Status = status
-	t.oversize = oversize
+	t.Status = TaskFailed
+	t.resourceKind = kind
+	t.resourceUsed = used
+	t.resourceLimit = limit
 	proc := t.cmd.Process
 	m.mu.Unlock()
 	if proc != nil {
@@ -327,11 +382,40 @@ func (m *Manager) terminate(t *Task, status TaskStatus, oversize bool) {
 	}
 }
 
+// terminate kills a still-running task, recording the given terminal status. The
+// watch goroutine observes the exit and finalizes EndTime / notifications.
+func (m *Manager) terminate(t *Task, status TaskStatus) {
+	m.mu.Lock()
+	if t.Status != TaskRunning {
+		m.mu.Unlock()
+		return
+	}
+	t.Status = status
+	proc := t.cmd.Process
+	m.mu.Unlock()
+	if proc != nil {
+		treeKill(proc)
+	}
+}
+
+func taskResourceFailureNote(t *Task) string {
+	switch t.resourceKind {
+	case "memory":
+		return fmt.Sprintf("[terminated: process-tree memory %.1f MiB exceeded the %.1f MiB limit]",
+			float64(t.resourceUsed)/(1<<20), float64(t.resourceLimit)/(1<<20))
+	case "output":
+		return fmt.Sprintf("[terminated: task output %.1f MiB exceeded the %.1f MiB limit]",
+			float64(t.resourceUsed)/(1<<20), float64(t.resourceLimit)/(1<<20))
+	default:
+		return ""
+	}
+}
+
 func (m *Manager) notifFor(t *Task) Notification {
 	var sum string
 	switch {
-	case t.oversize:
-		sum = fmt.Sprintf("Task %q 输出超过上限已被终止 (%s)。", short(t.Command), t.Kind)
+	case t.resourceKind != "":
+		sum = fmt.Sprintf("Task %q failed: %s", short(t.Command), taskResourceFailureNote(t))
 	case t.Status == TaskCompleted:
 		sum = fmt.Sprintf("Task %q 已完成 (exit %d)。用 TaskOutput 或 Read 读取输出文件。", short(t.Command), t.ExitCode)
 	case t.Status == TaskFailed:
@@ -414,7 +498,7 @@ func (m *Manager) Kill(id string) bool {
 	if !ok {
 		return false
 	}
-	m.terminate(t, TaskKilled, false)
+	m.terminate(t, TaskKilled)
 	return true
 }
 
@@ -432,7 +516,7 @@ func (m *Manager) KillAll() int {
 		running := t.Status == TaskRunning
 		m.mu.Unlock()
 		if running {
-			m.terminate(t, TaskKilled, false)
+			m.terminate(t, TaskKilled)
 			n++
 		}
 	}

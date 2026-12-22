@@ -167,9 +167,44 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err := cmd.Run()
+	setDetached(cmd)
+	if err := cmd.Start(); err != nil {
+		return Errorf(fmt.Sprintf("[failed to run: %v]", err)), nil
+	}
+
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	limit := configuredTaskMemoryLimit()
+	ticker := time.NewTicker(resourcePollInterval)
+	defer ticker.Stop()
+	var err error
+	var memoryUsed int64
+waitLoop:
+	for {
+		select {
+		case err = <-waitCh:
+			break waitLoop
+		case <-ticker.C:
+			if limit > 0 {
+				if used, ok := processTreeMemoryBytes(cmd.Process.Pid); ok && used > limit {
+					memoryUsed = used
+					treeKill(cmd.Process)
+					err = <-waitCh
+					break waitLoop
+				}
+			}
+		case <-cctx.Done():
+			treeKill(cmd.Process)
+			err = <-waitCh
+			break waitLoop
+		}
+	}
 
 	out := Capture(tc, buf.String())
+	if memoryUsed > 0 {
+		return Errorf(out + fmt.Sprintf("\n\n[terminated: process-tree memory %.1f MiB exceeded the %.1f MiB limit]",
+			float64(memoryUsed)/(1<<20), float64(limit)/(1<<20))), nil
+	}
 	if cctx.Err() == context.DeadlineExceeded {
 		return Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
 	}
