@@ -1,9 +1,9 @@
 package noaadapter
 
 import (
-	"github.com/Autumn-27/norma/agentcore"
-	"github.com/Autumn-27/norma/noa"
-	"github.com/Autumn-27/norma/tool"
+	"github.com/khanjanny/norma/agentcore"
+	"github.com/khanjanny/norma/noa"
+	"github.com/khanjanny/norma/tool"
 )
 
 // Enable wires noa into a set of agentcore Options.

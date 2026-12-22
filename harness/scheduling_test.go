@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/permission"
-	"github.com/Autumn-27/norma/tool"
+	"github.com/khanjanny/norma/llm"
+	"github.com/khanjanny/norma/permission"
+	"github.com/khanjanny/norma/tool"
 )
 
 // concurrencyProbe records the peak number of simultaneous executions.

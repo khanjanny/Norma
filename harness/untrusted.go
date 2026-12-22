@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Autumn-27/norma/tool"
+	"github.com/khanjanny/norma/tool"
 )
 
 // Tool results can carry text that imitates the boundary markers. The payload

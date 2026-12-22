@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/Autumn-27/norma/llm"
+	"github.com/khanjanny/norma/llm"
 )
 
 // EventType enumerates the eight hook points (FR-08.2).
