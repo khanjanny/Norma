@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/permission"
-	"github.com/Autumn-27/norma/tool"
-	"github.com/Autumn-27/norma/transcript"
+	"github.com/khanjanny/norma/harness"
+	"github.com/khanjanny/norma/llm"
+	"github.com/khanjanny/norma/permission"
+	"github.com/khanjanny/norma/tool"
+	"github.com/khanjanny/norma/transcript"
 )
 
 // textServer replies with a single end_turn text message carrying usage.
