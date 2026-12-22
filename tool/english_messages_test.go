@@ -40,8 +40,10 @@ func TestTaskCompletionMessagesAreEnglish(t *testing.T) {
 			`Task "make" completed (exit 0). Use TaskOutput or Read to read the output file.`},
 		{&Task{Command: "make", Kind: KindBash, Status: TaskFailed, ExitCode: 2},
 			`Task "make" failed (exit 2). Use TaskOutput or Read to read the output file.`},
-		{&Task{Command: "yes", Kind: KindBash, Status: TaskFailed, oversize: true},
-			`Task "yes" was terminated because its output exceeded the limit (` + string(KindBash) + `).`},
+		{&Task{Command: "yes", Kind: KindBash, Status: TaskFailed, resourceKind: "output", resourceUsed: 60 << 20, resourceLimit: 50 << 20},
+			`Task "yes" failed: [terminated: task output 60.0 MiB exceeded the 50.0 MiB limit]`},
+		{&Task{Command: "hog", Kind: KindBash, Status: TaskFailed, resourceKind: "memory", resourceUsed: 1536 << 20, resourceLimit: 1 << 30},
+			`Task "hog" failed: [terminated: process-tree memory 1536.0 MiB exceeded the 1024.0 MiB limit]`},
 	} {
 		if got := m.notifFor(tc.task).Summary; got != tc.want {
 			t.Errorf("summary %q, want %q", got, tc.want)

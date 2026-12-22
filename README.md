@@ -1,5 +1,13 @@
 # Norma
 
+> **Fork notice.** This is a fork of [BaaRai/Norma](https://github.com/BaaRai/Norma), the
+> continuation of [Autumn-27/Norma](https://github.com/Autumn-27/Norma) (Apache-2.0), maintained
+> for [ASTRA](https://github.com/khanjanny/astra). Changes from upstream v0.4.14: the module path is
+> `github.com/khanjanny/norma`; Bash and background task process trees get a resident-memory limit
+> on Linux (`tool/task_memory_linux.go`, `ASTRA_TOOL_MEMORY_LIMIT_MB` / `NORMA_TOOL_MEMORY_LIMIT_MB`,
+> default 1 GiB); the skill listing budget is 16,000 characters instead of 8,000. Tag `v0.3.3` and
+> branch `release/v0.3` keep the previous line; `upstream-main` and `baarai-main` mirror upstream.
+
 A general-purpose **Agent Harness SDK in Go**. Norma is the engine that turns a language model into an autonomous agent: a streaming tool-use loop that lets a model read, run, and reason its way through a task while you keep control of the prompt, the tools, and the safety boundary.
 
 You point it at any model (via the **Anthropic** *or* **OpenAI** wire format), drive it with a **host-controlled system prompt**, and extend it with your own tools, permission policy, hooks, and subagents. It ships as a focused, near-dependency-free library — the loop, scheduler, and safety boundary are provider- and scenario-agnostic: they don't know whether they're driving a coding agent, a security auditor, or a customer-support bot.
